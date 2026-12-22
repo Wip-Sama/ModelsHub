@@ -38,6 +38,7 @@ from modelshub.server.routers import (
     jobs,
     mlflow_proxy,
     notifications,
+    repo,
     storage,
 )
 from modelshub.storage.backends import (
@@ -46,6 +47,7 @@ from modelshub.storage.backends import (
     StorageBackend,
 )
 from modelshub.storage.cache import ArchiveCache
+from modelshub.storage.meta_cache import StorageMetadataCache
 from modelshub.storage.s3 import S3StorageBackend
 
 logger = logging.getLogger(__name__)
@@ -136,7 +138,9 @@ def create_app(
             cfg.storage_splits_prefix,
         ),
         max_bytes=max_cache_bytes,
+        artifact_max_file_bytes=cfg.hub_artifact_cache_max_file_mb * 1024 * 1024,
     )
+    meta_cache = StorageMetadataCache(ttl_seconds=float(cfg.hub_meta_cache_ttl_sec))
 
     resolved_oidc = oidc_client
     if resolved_oidc is None and cfg.oidc_configured:
@@ -218,6 +222,8 @@ def create_app(
             task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await task
+            if isinstance(backend, FTPStorageBackend):
+                backend.close_pool()
 
     app = FastAPI(title=cfg.hub_project_name, version=__version__, lifespan=lifespan)
     app.state.settings = cfg
@@ -227,10 +233,12 @@ def create_app(
     app.state.jwt_secret = jwt_secret
     app.state.storage = backend
     app.state.archive_cache = archive_cache
+    app.state.meta_cache = meta_cache
     app.state.oidc_client = resolved_oidc
     app.state.telegram = resolved_telegram
     app.state.notifier = dispatcher
     app.state.pkce_states = {}
+    app.state.cli_login_requests = {}
     app.state.kaggle = kaggle_disp
     app.state.colab = colab_disp
     app.state.job_manager = job_mgr
@@ -250,6 +258,7 @@ def create_app(
     app.include_router(notifications.router)
     app.include_router(storage.router)
     app.include_router(datasets.router)
+    app.include_router(repo.router)
     app.include_router(mlflow_proxy.router)
     app.include_router(jobs.router)
     app.include_router(compute.router)

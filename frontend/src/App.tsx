@@ -415,6 +415,7 @@ export default function App() {
         open={launchOpen}
         mode={launchMode}
         initialJob={launchInitialJob}
+        recentJobs={runs.slice(0, 10)}
         onClose={() => setLaunchOpen(false)}
         packs={packs}
         defaultEntrypoint={authConfig?.default_entrypoint ?? 'train'}

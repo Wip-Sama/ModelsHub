@@ -2,15 +2,18 @@
 
 from __future__ import annotations
 
+import hmac
+import html
 import json
 import logging
 import secrets
 import time
+import urllib.parse
 import uuid
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, Request, Response
-from fastapi.responses import RedirectResponse
+from fastapi import APIRouter, Depends, Form, HTTPException, Request, Response
+from fastapi.responses import HTMLResponse, RedirectResponse
 
 from modelshub.server.auth.deps import (
     AuthContext,
@@ -32,6 +35,8 @@ from modelshub.server.auth.tokens import (
 from modelshub.server.config import HubSettings
 from modelshub.server.db import HubDatabase, utc_now_iso
 from modelshub.server.schemas import (
+    CliLoginPollRequest,
+    CliLoginStartRequest,
     DeviceFlowPollRequest,
     TokenCreateRequest,
     TokenCreateResponse,
@@ -174,7 +179,9 @@ def oidc_callback(
         oidc_groups=identity.groups,
     )
     session_token = _create_session(db, settings, user_row["id"])
-    resp = RedirectResponse(url="/", status_code=302)
+    post_login = request.cookies.get("modelshub_post_login", "")
+    target_url = post_login if (post_login.startswith("/auth/cli") and "://" not in post_login) else "/"
+    resp = RedirectResponse(url=target_url, status_code=302)
     resp.set_cookie(
         key=settings.session_cookie_name,
         value=session_token,
@@ -184,6 +191,8 @@ def oidc_callback(
         max_age=settings.session_ttl_seconds,
         path="/",
     )
+    if post_login:
+        resp.delete_cookie("modelshub_post_login", path="/")
     return resp
 
 
@@ -216,10 +225,254 @@ def auth_public_config(settings: HubSettings = Depends(get_settings)) -> dict[st
     }
 
 
+def _cli_login_store(request: Request) -> dict[str, dict[str, Any]]:
+    store: dict[str, dict[str, Any]] | None = getattr(request.app.state, "cli_login_requests", None)
+    if store is None:
+        store = {}
+        request.app.state.cli_login_requests = store
+    now = time.time()
+    expired = [k for k, v in store.items() if float(v.get("expires_at", 0)) < now]
+    for k in expired:
+        store.pop(k, None)
+    return store
+
+
+def _resolve_browser_user(
+    request: Request,
+    settings: HubSettings,
+    db: HubDatabase,
+) -> dict[str, Any] | None:
+    cookie_val = request.cookies.get(settings.session_cookie_name)
+    if cookie_val:
+        row = db.fetch_one(
+            """
+            SELECT u.* FROM sessions s
+            JOIN users u ON u.id = s.user_id
+            WHERE s.token_hash = ? AND s.expires_at > ?
+            """,
+            (hash_secret(cookie_val), time.time()),
+        )
+        if row:
+            return row
+    if settings.hub_allow_dev_auth and not settings.oidc_configured:
+        return ensure_user_record(
+            db,
+            oidc_sub="dev-admin",
+            email="dev@modelshub.local",
+            display_name="Dev Admin",
+            role="admin",
+            oidc_groups=["modelshub-admins"],
+        )
+    return None
+
+
+def _render_cli_page(title: str, body_html: str) -> HTMLResponse:
+    page = f"""<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>{html.escape(title)}</title>
+  <style>
+    body {{ margin:0; font-family:system-ui,-apple-system,sans-serif; background:#0b1120; color:#e2e8f0;
+            display:flex; align-items:center; justify-content:center; min-height:100vh; padding:24px; }}
+    .card {{ background:#111827; border:1px solid #1f2937; border-radius:14px; padding:28px;
+             max-width:440px; width:100%; box-shadow:0 20px 50px rgba(0,0,0,.45); }}
+    h1 {{ margin:0 0 12px; font-size:20px; color:#f8fafc; }}
+    p {{ margin:0 0 14px; color:#94a3b8; font-size:14px; line-height:1.5; }}
+    .code {{ font-family:ui-monospace,monospace; font-size:22px; letter-spacing:2px; color:#38bdf8;
+             background:#0f172a; border:1px solid #1e293b; border-radius:8px; padding:12px; text-align:center;
+             margin:16px 0; }}
+    button {{ width:100%; padding:12px 16px; border:0; border-radius:8px; font-weight:600; font-size:15px;
+              background:#10b981; color:#042f2e; cursor:pointer; }}
+    button:hover {{ background:#34d399; }}
+    .ok {{ color:#34d399; font-weight:600; }}
+    .err {{ color:#f87171; font-weight:600; }}
+  </style>
+</head>
+<body><div class="card">{body_html}</div></body>
+</html>"""
+    return HTMLResponse(content=page)
+
+
+@router.post("/api/auth/cli/start")
+def cli_login_start(
+    request: Request,
+    payload: CliLoginStartRequest | None = None,
+    settings: HubSettings = Depends(get_settings),
+) -> dict[str, Any]:
+    """Start a Hub Browser Handoff CLI login session (works with standard Web OIDC, no Device Flow needed)."""
+    req_data = payload or CliLoginStartRequest()
+    request_id = f"cli-{uuid.uuid4().hex[:16]}"
+    poll_secret = secrets.token_urlsafe(24)
+    raw_code = secrets.token_hex(4).upper()
+    user_code = f"{raw_code[:4]}-{raw_code[4:]}"
+    csrf_token = secrets.token_urlsafe(16)
+    expires_in = 600
+    _cli_login_store(request)[request_id] = {
+        "request_id": request_id,
+        "poll_secret": poll_secret,
+        "user_code": user_code,
+        "csrf_token": csrf_token,
+        "token_name": req_data.token_name,
+        "client_host": req_data.client_host,
+        "status": "pending",
+        "expires_at": time.time() + expires_in,
+    }
+    verification_uri = f"{settings.normalized_public_url}/auth/cli?code={urllib.parse.quote(user_code)}"
+    return {
+        "request_id": request_id,
+        "poll_secret": poll_secret,
+        "user_code": user_code,
+        "verification_uri": verification_uri,
+        "interval": 2,
+        "expires_in": expires_in,
+    }
+
+
+@router.get("/auth/cli")
+def cli_login_page(
+    request: Request,
+    code: str = "",
+    settings: HubSettings = Depends(get_settings),
+    db: HubDatabase = Depends(get_db),
+):
+    """Browser confirmation page for ``modelshub auth login``."""
+    user_row = _resolve_browser_user(request, settings, db)
+    if user_row is None:
+        if settings.oidc_configured:
+            target = f"/auth/cli?code={urllib.parse.quote(code)}"
+            resp = RedirectResponse(url="/auth/login", status_code=302)
+            resp.set_cookie(
+                key="modelshub_post_login",
+                value=target,
+                httponly=True,
+                secure=settings.secure_cookies,
+                samesite="lax",
+                max_age=600,
+                path="/",
+            )
+            return resp
+        return _render_cli_page(
+            "ModelsHub CLI Login",
+            '<h1>Sign-in Required</h1><p class="err">OIDC is not configured on this server.</p>',
+        )
+
+    store = _cli_login_store(request)
+    match = next((v for v in store.values() if v.get("user_code") == code.strip().upper()), None)
+    if not match or match.get("status") != "pending":
+        return _render_cli_page(
+            "ModelsHub CLI Login",
+            '<h1>Invalid or Expired Code</h1>'
+            '<p class="err">This CLI login code is invalid, expired, or already used. '
+            'Run <code>modelshub auth login</code> again.</p>',
+        )
+
+    host_line = (
+        f"<p>Device: <strong>{html.escape(str(match['client_host']))}</strong></p>"
+        if match.get("client_host")
+        else ""
+    )
+    body = (
+        f"<h1>Authorize {html.escape(settings.hub_project_name)} CLI</h1>"
+        f"<p>Signed in as <strong>{html.escape(str(user_row['display_name']))}</strong> "
+        f"({html.escape(str(user_row['email']))})</p>"
+        f"{host_line}"
+        f'<div class="code">{html.escape(str(match["user_code"]))}</div>'
+        f'<p>Confirm this code matches your terminal to mint a 90-day Personal Access Token '
+        f'named <code>{html.escape(str(match["token_name"]))}</code>.</p>'
+        f'<form method="post" action="/auth/cli/approve">'
+        f'<input type="hidden" name="request_id" value="{html.escape(str(match["request_id"]))}" />'
+        f'<input type="hidden" name="csrf_token" value="{html.escape(str(match["csrf_token"]))}" />'
+        f'<button type="submit">Approve CLI Login</button>'
+        f"</form>"
+    )
+    return _render_cli_page(f"Authorize {settings.hub_project_name} CLI", body)
+
+
+@router.post("/auth/cli/approve")
+def cli_login_approve(
+    request: Request,
+    request_id: str = Form(...),
+    csrf_token: str = Form(...),
+    settings: HubSettings = Depends(get_settings),
+    db: HubDatabase = Depends(get_db),
+) -> HTMLResponse:
+    """Approve a pending CLI login request and mint a Personal Access Token."""
+    user_row = _resolve_browser_user(request, settings, db)
+    if user_row is None:
+        raise HTTPException(status_code=401, detail="Browser session required.")
+    entry = _cli_login_store(request).get(request_id)
+    if not entry or entry.get("status") != "pending":
+        return _render_cli_page(
+            "CLI Login Expired",
+            '<h1>Request Expired</h1><p class="err">Please run <code>modelshub auth login</code> again.</p>',
+        )
+    if not hmac.compare_digest(str(entry.get("csrf_token") or ""), csrf_token):
+        raise HTTPException(status_code=403, detail="Invalid CSRF token.")
+
+    role = str(user_row.get("role") or "member")
+    scopes = (
+        ["read", "jobs:write", "storage:write", "admin"]
+        if role == "admin"
+        else ["read", "jobs:write", "storage:write"]
+    )
+    pat = _mint_pat_row(
+        db,
+        user_id=str(user_row["id"]),
+        name=str(entry.get("token_name") or "cli-login"),
+        scopes=scopes,
+        expires_days=90,
+    )
+    entry["status"] = "approved"
+    entry["token"] = pat.token
+    entry["token_prefix"] = pat.token_prefix
+    entry["user"] = {
+        "id": user_row["id"],
+        "email": user_row["email"],
+        "display_name": user_row["display_name"],
+        "role": role,
+    }
+    return _render_cli_page(
+        "CLI Authorized",
+        '<h1>CLI Authorized</h1>'
+        '<p class="ok">Your terminal is now authenticated!</p>'
+        '<p>You can close this browser tab and return to your terminal.</p>',
+    )
+
+
+@router.post("/api/auth/cli/poll")
+def cli_login_poll(
+    request: Request,
+    payload: CliLoginPollRequest,
+) -> dict[str, Any]:
+    """Poll for completion of a Hub Browser Handoff CLI login session."""
+    store = _cli_login_store(request)
+    entry = store.get(payload.request_id)
+    if not entry:
+        return {"status": "error", "detail": "CLI login request expired or not found."}
+    if not hmac.compare_digest(str(entry.get("poll_secret") or ""), payload.poll_secret):
+        raise HTTPException(status_code=403, detail="Invalid poll secret.")
+    if entry.get("status") == "pending":
+        return {"status": "pending"}
+    if entry.get("status") == "approved":
+        store.pop(payload.request_id, None)
+        return {
+            "status": "approved",
+            "token": entry["token"],
+            "token_prefix": entry["token_prefix"],
+            "user": entry["user"],
+        }
+    return {"status": "error", "detail": "CLI login denied."}
+
+
 @router.post("/api/auth/device/start")
 def device_flow_start(request: Request) -> dict[str, Any]:
     oidc = _get_oidc_client(request)
-    return oidc.start_device_flow()
+    try:
+        return oidc.start_device_flow()
+    except RuntimeError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
 
 
 @router.post("/api/auth/device/poll")
@@ -230,7 +483,10 @@ def device_flow_poll(
     db: HubDatabase = Depends(get_db),
 ) -> dict[str, Any]:
     oidc = _get_oidc_client(request)
-    status, data = oidc.poll_device_flow(payload.device_code)
+    try:
+        status, data = oidc.poll_device_flow(payload.device_code)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
     if status in ("pending", "slow_down"):
         return {"status": status}
     if status != "approved":

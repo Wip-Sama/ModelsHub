@@ -151,6 +151,34 @@ export interface StorageEntry {
   size: number | null
 }
 
+export interface RepoBranchesResponse {
+  repo: string
+  default_branch: string
+  branches: string[]
+  configured: boolean
+}
+
+export interface RepoConfigEntry {
+  path: string
+  group: string
+  model_family: string
+}
+
+export interface RepoConfigsResponse {
+  repo?: string
+  branch: string
+  configs: RepoConfigEntry[]
+  configured: boolean
+}
+
+export interface RepoConfigPreviewResponse {
+  path: string
+  branch: string
+  model_family: string
+  summary: Record<string, string | number | boolean>
+  raw_preview: string
+}
+
 export interface MlflowModelsResponse {
   tracking_uri: string
   registered_models: Array<{
@@ -283,9 +311,19 @@ export const hubApi = {
       method: 'POST',
     }),
 
-  // Storage, Datasets & MLflow Browsers
+  // Storage, Datasets, Repo Discovery & MLflow Browsers
   listDatasets: () => apiFetch<{ datasets: DatasetSummary[] }>('/api/datasets'),
   getDataset: (name: string) => apiFetch<DatasetDetail>(`/api/datasets/${encodeURIComponent(name)}`),
+  listRepoBranches: (refresh = false) =>
+    apiFetch<RepoBranchesResponse>(`/api/repo/branches?refresh=${refresh ? 'true' : 'false'}`),
+  listRepoConfigs: (branch: string, refresh = false) =>
+    apiFetch<RepoConfigsResponse>(
+      `/api/repo/configs?branch=${encodeURIComponent(branch)}&refresh=${refresh ? 'true' : 'false'}`,
+    ),
+  previewRepoConfig: (path: string, branch: string) =>
+    apiFetch<RepoConfigPreviewResponse>(
+      `/api/repo/config-preview?path=${encodeURIComponent(path)}&branch=${encodeURIComponent(branch)}`,
+    ),
   listStorageEntries: (remoteDir = '') =>
     apiFetch<{ dir: string; entries: StorageEntry[] }>(
       remoteDir ? `/api/storage/list-entries/${remoteDir}` : '/api/storage/list-entries',

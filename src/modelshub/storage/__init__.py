@@ -17,6 +17,7 @@ from modelshub.storage.backends import (
     sha256_file,
 )
 from modelshub.storage.cache import ArchiveCache
+from modelshub.storage.meta_cache import StorageMetadataCache
 from modelshub.storage.streaming import ProgressFileReader, QueueStreamReader
 
 __all__ = [
@@ -29,6 +30,7 @@ __all__ = [
     "ProgressFileReader",
     "QueueStreamReader",
     "StorageBackend",
+    "StorageMetadataCache",
     "build_public_url",
     "format_json_bytes",
     "init_project_folders",

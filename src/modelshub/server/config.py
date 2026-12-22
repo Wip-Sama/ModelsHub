@@ -56,6 +56,8 @@ class HubSettings(BaseSettings):
 
     # Automated Maintenance & Cache Cap
     hub_cache_max_gb: float = Field(default=0.0, ge=0.0)
+    hub_artifact_cache_max_file_mb: int = Field(default=25, ge=0)
+    hub_meta_cache_ttl_sec: int = Field(default=45, ge=0)
     hub_log_retention_days: int = Field(default=30, ge=0)
     hub_maintenance_interval_minutes: int = Field(default=60, ge=1)
 

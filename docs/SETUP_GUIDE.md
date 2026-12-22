@@ -46,26 +46,35 @@ openssl rand -hex 24
 openssl rand -hex 32
 ```
 
-### 2.2 Authentik OIDC (Web UI SSO + CLI Device Flow)
+### 2.2 Authentik OIDC (Web UI SSO + CLI Login & Optional Device Code Flow)
 
 1. Open your **Authentik Admin Interface** → **Applications → Providers → Create → OAuth2/OpenID Provider**:
    - **Name:** `ModelsHub (<Project>)`
    - **Client type:** `Confidential`
-   - **Redirect URIs / Origins:** `https://hub.<your-domain>/auth/callback`
-   - **Grant types:** Enable **Authorization Code** *and* **Device Code** (Device Code is required for `modelshub auth login`).
+   - **Redirect URIs / Origins:** `strict: https://hub.<your-domain>/auth/callback`
    - **Scopes:** Select `openid`, `email`, `profile`, and a Scope Mapping that includes `groups` (or `roles`).
    - Save and copy:
-     - **Client ID** → `OIDC_CLIENT_ID`
-     - **Client Secret** → `OIDC_CLIENT_SECRET`
+     - **Client ID** → `OIDC_CLIENT_ID` (or `HUB_OIDC_CLIENT_ID` when sharing `.env` with MLflow)
+     - **Client Secret** → `OIDC_CLIENT_SECRET` (or `HUB_OIDC_CLIENT_SECRET`)
 2. Go to **Applications → Applications → Create** and bind it to the provider (e.g. slug `modelshub-project`).
    - Copy the **OpenID Configuration Issuer** URL (e.g. `https://auth.<your-domain>/application/o/modelshub-project/`) → `OIDC_ISSUER_URL`.
 3. Create/assign Authentik Groups (e.g. `<project>-admins` and `<project>-users`):
    - `OIDC_ADMIN_GROUPS=<project>-admins,authentik Admins`
    - `OIDC_ALLOWED_GROUPS=<project>-users,<project>-admins`
    - `OIDC_REQUIRE_ROLE=true`
-4. **If running integrated MLflow:** Create a second OAuth2/OpenID Provider in Authentik for MLflow with redirect URI `https://mlflow.<your-domain>/callback`, and fill `OIDC_DISCOVERY_URL`, `MLFLOW_OIDC_CLIENT_ID`, `MLFLOW_OIDC_CLIENT_SECRET`, `MLFLOW_OIDC_REDIRECT_URI` in `.env`.
+4. **CLI Login (`modelshub auth login`):**
+   - **Default (Zero Extra Authentik Config):** `modelshub auth login --hub-url https://hub.<your-domain>` uses **Hub Browser Handoff** (`/auth/cli?code=...`), which reuses your standard Authentik Web OIDC login and mints a 90-day PAT when you click **Approve CLI Login**.
+   - **Optional — Direct Authentik RFC 8628 Device Flow (`modelshub auth login --device`):**
+     If you want `https://auth.<your-domain>/device?code=...` to work directly (otherwise Authentik returns `404` on `/device`):
+     1. In Authentik Admin → **Flows & Stages → Stages → Create → OAuth Device Code Stage** (name it e.g. `default-oauth-device-code-stage`).
+     2. Go to **Flows & Stages → Flows → Create**:
+        - **Name:** `Device Code Flow`, **Slug:** `device-code-flow`, **Designation:** `Stage configuration` (or `Authentication` on older Authentik versions).
+        - Open the new flow → **Stage Bindings → Bind existing stage** → bind `default-oauth-device-code-stage` (order `10`).
+     3. Go to **System → Brands → Edit (`authentik-default`) → Default Flows → Device code flow** → select your `Device Code Flow` and save.
+     4. Test with `modelshub auth login --hub-url https://hub.<your-domain> --device`.
+5. **If running integrated MLflow:** Create a second OAuth2/OpenID Provider in Authentik for MLflow with redirect URI `https://mlflow.<your-domain>/callback`, and fill `OIDC_DISCOVERY_URL`, `MLFLOW_OIDC_CLIENT_ID`, `MLFLOW_OIDC_CLIENT_SECRET`, `MLFLOW_OIDC_REDIRECT_URI` in `.env`.
 
-### 2.3 Generic FTP / FTPS Storage (e.g. Aruba Hosting)
+### 2.3 Generic FTP / FTPS Storage (e.g. Aruba Hosting) & MLflow Caching
 
 1. From your hosting provider's control panel (e.g. Aruba Hosting → **FTP Access**):
    - **Host:** `ftp.yourdomain.ext` → `FTP_HOST` (or `ARUBA_FTP_HOST`)
@@ -73,7 +82,11 @@ openssl rand -hex 32
    - **Username / Password:** → `FTP_USER` / `FTP_PASS` (kept strictly server-side, never sent to Kaggle/Colab VMs)
    - **Base Directory:** Existing writable folder on the FTP server (e.g. `/www.yourdomain.ext/modelshub-project`) → `FTP_BASE_DIR`
    - **TLS:** `true` → `FTP_TLS` (explicit FTPS with `PROT P` and passive mode)
-2. **Optional — Direct Public HTTPS Reads (Recommended for Fast Cloud Downloads):**
+2. **MLflow Artifact Caching & FTPS Connection Pooling:**
+   - `HUB_CACHE_MAX_GB=5` — LRU cap for the Hub SSD cache (`/data/cache`), storing dataset/pack archives and small MLflow artifacts (plots, YAML, JSON, CSV, logs).
+   - `HUB_ARTIFACT_CACHE_MAX_FILE_MB=25` — Maximum individual MLflow artifact size cached on SSD; larger files (`.pt`, `.onnx`, `.safetensors`, checkpoints) remain 100% zero-disk streamed.
+   - `HUB_META_CACHE_TTL_SEC=45` — In-memory write-through TTL cache for FTP directory listings and file sizes (invalidated immediately on upload/delete).
+3. **Optional — Direct Public HTTPS Reads (Recommended for Fast Cloud Downloads):**
    - If your FTP directory is served over HTTPS by your web host (e.g. `https://files.yourdomain.ext/modelshub-project`), set `STORAGE_PUBLIC_BASE_URL` (or `ARUBA_PUBLIC_BASE_URL`).
    - Cloud VMs and CLI downloads will fetch directly over HTTPS with SHA-256 verification and automatically fall back to the Hub HTTPS bridge if unavailable.
    - After starting the Hub, run **`modelshub init-storage`** (or click **Init Folders + .htaccess** in the Admin Console) to create default folders and upload `.htaccess` (`Options -Indexes`) so directory listings are disabled.

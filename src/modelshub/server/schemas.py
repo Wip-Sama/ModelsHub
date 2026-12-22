@@ -199,6 +199,16 @@ class DeviceFlowPollRequest(BaseModel):
     token_name: str = Field(default="cli-device-login", min_length=1, max_length=100)
 
 
+class CliLoginStartRequest(BaseModel):
+    token_name: str = Field(default="cli-login", min_length=1, max_length=100)
+    client_host: str = Field(default="", max_length=120)
+
+
+class CliLoginPollRequest(BaseModel):
+    request_id: str = Field(..., min_length=8)
+    poll_secret: str = Field(..., min_length=8)
+
+
 class TelegramTestRequest(BaseModel):
     chat_id: str | None = None
 

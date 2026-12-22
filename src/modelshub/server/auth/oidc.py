@@ -102,10 +102,13 @@ class AuthentikOIDCClient:
         ):
             return self._discovery_cache
         url = f"{self.issuer_url}/.well-known/openid-configuration"
-        with httpx.Client(timeout=self.timeout) as client:
-            resp = client.get(url)
-            resp.raise_for_status()
-            meta = resp.json()
+        try:
+            with httpx.Client(timeout=self.timeout) as client:
+                resp = client.get(url)
+                resp.raise_for_status()
+                meta = resp.json()
+        except httpx.HTTPError as exc:
+            raise RuntimeError(f"OIDC discovery failed ({url}): {exc}") from exc
         self._discovery_cache = meta
         self._discovery_cached_at = time.monotonic()
         return meta
@@ -195,10 +198,13 @@ class AuthentikOIDCClient:
         data = {"client_id": self.client_id, "scope": self.scopes}
         if self.client_secret:
             data["client_secret"] = self.client_secret
-        with httpx.Client(timeout=self.timeout) as client:
-            resp = client.post(endpoint, data=data)
-            resp.raise_for_status()
-            return resp.json()
+        try:
+            with httpx.Client(timeout=self.timeout) as client:
+                resp = client.post(endpoint, data=data)
+                resp.raise_for_status()
+                return resp.json()
+        except httpx.HTTPError as exc:
+            raise RuntimeError(f"OIDC device_authorization request failed: {exc}") from exc
 
     def poll_device_flow(self, device_code: str) -> tuple[str, dict[str, Any]]:
         meta = self.discover()
@@ -209,8 +215,11 @@ class AuthentikOIDCClient:
         }
         if self.client_secret:
             data["client_secret"] = self.client_secret
-        with httpx.Client(timeout=self.timeout) as client:
-            resp = client.post(meta["token_endpoint"], data=data)
+        try:
+            with httpx.Client(timeout=self.timeout) as client:
+                resp = client.post(meta["token_endpoint"], data=data)
+        except httpx.HTTPError as exc:
+            raise RuntimeError(f"OIDC device token poll request failed: {exc}") from exc
         if resp.status_code == 200:
             return "approved", resp.json()
         body: dict[str, Any] = {}

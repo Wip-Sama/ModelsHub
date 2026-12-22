@@ -5,11 +5,13 @@ from __future__ import annotations
 import json
 import logging
 import os
+import platform
 import shutil
 import subprocess
 import tarfile
 import tempfile
 import time
+import webbrowser
 from pathlib import Path
 from typing import Any
 
@@ -119,8 +121,14 @@ def auth_login(
     hub_url: str = typer.Option(..., "--hub-url", prompt="ModelsHub URL", help="e.g. https://hub.example.com"),
     token: str | None = typer.Option(None, "--token", help="Save an existing PAT directly"),
     token_name: str = typer.Option("cli-login", "--token-name", help="Name for the minted CLI PAT"),
+    device: bool = typer.Option(
+        False,
+        "--device",
+        help="Use direct OIDC RFC 8628 Device Flow instead of Hub Browser Handoff",
+    ),
+    no_browser: bool = typer.Option(False, "--no-browser", help="Print login URL without auto-opening browser"),
 ) -> None:
-    """Authenticate via OIDC Device Flow or save a Personal Access Token."""
+    """Authenticate via Hub Browser Handoff (default), OIDC Device Flow (--device), or PAT (--token)."""
     clean_url = hub_url.strip().rstrip("/")
     if token:
         path = save_cli_config(clean_url, token)
@@ -129,12 +137,55 @@ def auth_login(
 
     client = HubClient(hub_url=clean_url, token="")
     try:
+        if not device:
+            start = client.request(
+                "POST",
+                "/api/auth/cli/start",
+                json_body={"token_name": token_name, "client_host": platform.node()},
+            )
+            url = str(start.get("verification_uri") or "")
+            console.print(f"[bold cyan]Open:[/bold cyan] {url}")
+            if start.get("user_code"):
+                console.print(f"[bold yellow]Code:[/bold yellow] {start['user_code']}")
+            if url and not no_browser:
+                try:
+                    webbrowser.open(url)
+                except Exception:
+                    pass
+            interval = max(2, int(start.get("interval", 2)))
+            deadline = time.monotonic() + int(start.get("expires_in", 600))
+            while time.monotonic() < deadline:
+                time.sleep(interval)
+                res = client.request(
+                    "POST",
+                    "/api/auth/cli/poll",
+                    json_body={
+                        "request_id": start["request_id"],
+                        "poll_secret": start["poll_secret"],
+                    },
+                )
+                if res.get("status") == "approved":
+                    path = save_cli_config(clean_url, res["token"])
+                    user = res.get("user", {})
+                    console.print(
+                        f"[bold green]Logged in as {user.get('display_name')} ({user.get('email')})![/bold green] "
+                        f"Saved PAT {res.get('token_prefix')} to {path}"
+                    )
+                    return
+                if res.get("status") == "error":
+                    raise RuntimeError(f"CLI login failed: {res.get('detail')}")
+            raise RuntimeError("CLI login timed out.")
+
         start = client.request("POST", "/api/auth/device/start")
-        console.print(
-            f"[bold cyan]Open:[/bold cyan] {start.get('verification_uri_complete') or start.get('verification_uri')}"
-        )
+        url = str(start.get("verification_uri_complete") or start.get("verification_uri") or "")
+        console.print(f"[bold cyan]Open:[/bold cyan] {url}")
         if start.get("user_code"):
             console.print(f"[bold yellow]Code:[/bold yellow] {start['user_code']}")
+        if url and not no_browser:
+            try:
+                webbrowser.open(url)
+            except Exception:
+                pass
         interval = max(2, int(start.get("interval", 5)))
         deadline = time.monotonic() + int(start.get("expires_in", 300))
         while time.monotonic() < deadline:

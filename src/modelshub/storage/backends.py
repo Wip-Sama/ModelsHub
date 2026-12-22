@@ -18,6 +18,7 @@ import time
 import urllib.parse
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -323,6 +324,8 @@ class FTPStorageBackend(StorageBackend):
         base_dir: str = "/modelshub",
         use_tls: bool = True,
         timeout: float = 60.0,
+        pool_size: int = 4,
+        pool_idle_ttl: float = 60.0,
     ) -> None:
         self.host = host
         self.user = user
@@ -331,6 +334,11 @@ class FTPStorageBackend(StorageBackend):
         self.base_dir = "/" + base_dir.strip("/") if base_dir.strip("/") else ""
         self.use_tls = bool(use_tls)
         self.timeout = float(timeout)
+        self.pool_size = max(0, int(pool_size))
+        self.pool_idle_ttl = max(5.0, float(pool_idle_ttl))
+        self._pool: queue.LifoQueue[tuple[ftplib.FTP, float]] = queue.LifoQueue(
+            maxsize=max(1, self.pool_size)
+        )
 
     @classmethod
     def from_env(cls) -> FTPStorageBackend:
@@ -398,7 +406,73 @@ class FTPStorageBackend(StorageBackend):
         try:
             ftp.quit()
         except Exception:
-            ftp.close()
+            try:
+                ftp.close()
+            except Exception:
+                pass
+
+    def close_pool(self) -> None:
+        """Close all idle pooled FTPS connections."""
+        while True:
+            try:
+                ftp, _ = self._pool.get_nowait()
+            except queue.Empty:
+                break
+            self._safe_close(ftp)
+
+    def _checkout_ftp(self) -> ftplib.FTP:
+        """Borrow a healthy idle FTPS connection from the pool or open a new one."""
+        now = time.monotonic()
+        while self.pool_size > 0:
+            try:
+                ftp, returned_at = self._pool.get_nowait()
+            except queue.Empty:
+                break
+            if (now - returned_at) > self.pool_idle_ttl:
+                self._safe_close(ftp)
+                continue
+            try:
+                ftp.voidcmd("NOOP")
+                ftp.cwd("/")
+                return ftp
+            except Exception:
+                self._safe_close(ftp)
+        return self._connect()
+
+    def _release_ftp(self, ftp: ftplib.FTP) -> None:
+        """Return a healthy FTPS connection to the pool (or close if pool is full)."""
+        if self.pool_size <= 0:
+            self._safe_close(ftp)
+            return
+        try:
+            self._pool.put_nowait((ftp, time.monotonic()))
+        except queue.Full:
+            self._safe_close(ftp)
+
+    @contextmanager
+    def _borrow_ftp(self) -> Iterator[ftplib.FTP]:
+        ftp = self._checkout_ftp()
+        healthy = False
+        try:
+            yield ftp
+            healthy = True
+        finally:
+            if healthy:
+                self._release_ftp(ftp)
+            else:
+                self._safe_close(ftp)
+
+    def _run_read_with_retry(self, fn: Callable[[ftplib.FTP], Any]) -> Any:
+        """Execute an idempotent read/list/stat operation on a pooled connection with 1x retry."""
+        for attempt in range(2):
+            try:
+                with self._borrow_ftp() as ftp:
+                    return fn(ftp)
+            except (EOFError, OSError, ftplib.error_temp):
+                if attempt == 1:
+                    raise
+                continue
+        raise RuntimeError("Unreachable FTP retry state")
 
     def _full_path(self, remote_path: str) -> str:
         clean = sanitize_remote_path(remote_path)
@@ -435,11 +509,8 @@ class FTPStorageBackend(StorageBackend):
 
     def ensure_dir(self, remote_dir: str) -> None:
         full = self._full_path(remote_dir)
-        ftp = self._connect()
-        try:
+        with self._borrow_ftp() as ftp:
             self._chdir_or_create(ftp, full)
-        finally:
-            self._safe_close(ftp)
 
     def upload_file(self, local_path: str | Path, remote_path: str) -> str:
         clean = sanitize_remote_path(remote_path)
@@ -449,38 +520,36 @@ class FTPStorageBackend(StorageBackend):
         tmp_name = f"{basename}.part"
         file_size = os.path.getsize(local_path)
 
-        ftp = self._connect()
-        try:
-            self._chdir_or_create(ftp, parent)
-            progress, desc, total = create_byte_progress(
-                f"Uploading {os.path.basename(str(local_path))} (FTP)",
-                file_size,
-            )
-            with open(local_path, "rb") as fp:
-                if progress is not None:
-                    with progress:
-                        task_id = progress.add_task(desc, total=total)
-                        reader = ProgressFileReader(
-                            fp, lambda n: progress.update(task_id, advance=n)
-                        )
-                        ftp.storbinary(f"STOR {tmp_name}", reader, blocksize=CHUNK_SIZE)
-                else:
-                    ftp.storbinary(f"STOR {tmp_name}", fp, blocksize=CHUNK_SIZE)
+        with self._borrow_ftp() as ftp:
             try:
-                ftp.delete(basename)
-            except ftplib.error_perm:
-                pass
-            ftp.rename(tmp_name, basename)
-            logger.info("Uploaded '%s' to FTP: %s", local_path, full)
-            return clean
-        except Exception:
-            try:
-                ftp.delete(tmp_name)
+                self._chdir_or_create(ftp, parent)
+                progress, desc, total = create_byte_progress(
+                    f"Uploading {os.path.basename(str(local_path))} (FTP)",
+                    file_size,
+                )
+                with open(local_path, "rb") as fp:
+                    if progress is not None:
+                        with progress:
+                            task_id = progress.add_task(desc, total=total)
+                            reader = ProgressFileReader(
+                                fp, lambda n: progress.update(task_id, advance=n)
+                            )
+                            ftp.storbinary(f"STOR {tmp_name}", reader, blocksize=CHUNK_SIZE)
+                    else:
+                        ftp.storbinary(f"STOR {tmp_name}", fp, blocksize=CHUNK_SIZE)
+                try:
+                    ftp.delete(basename)
+                except ftplib.error_perm:
+                    pass
+                ftp.rename(tmp_name, basename)
+                logger.info("Uploaded '%s' to FTP: %s", local_path, full)
+                return clean
             except Exception:
-                pass
-            raise
-        finally:
-            self._safe_close(ftp)
+                try:
+                    ftp.delete(tmp_name)
+                except Exception:
+                    pass
+                raise
 
     def download_file(
         self,
@@ -494,22 +563,20 @@ class FTPStorageBackend(StorageBackend):
         dest.parent.mkdir(parents=True, exist_ok=True)
         tmp = dest.with_suffix(dest.suffix + ".part")
 
-        ftp = self._connect()
-        try:
-            with open(tmp, "wb") as fp:
-                ftp.retrbinary(f"RETR {full}", fp.write, blocksize=CHUNK_SIZE)
-            _verify_digest_if_given(tmp, expected_sha256, remote_path)
-            os.replace(tmp, dest)
-            logger.info("Downloaded FTP '%s' to '%s'", full, dest)
-            return dest
-        except ftplib.error_perm as exc:
-            tmp.unlink(missing_ok=True)
-            raise FileNotFoundError(f"FTP file not found: {full}") from exc
-        except Exception:
-            tmp.unlink(missing_ok=True)
-            raise
-        finally:
-            self._safe_close(ftp)
+        with self._borrow_ftp() as ftp:
+            try:
+                with open(tmp, "wb") as fp:
+                    ftp.retrbinary(f"RETR {full}", fp.write, blocksize=CHUNK_SIZE)
+                _verify_digest_if_given(tmp, expected_sha256, remote_path)
+                os.replace(tmp, dest)
+                logger.info("Downloaded FTP '%s' to '%s'", full, dest)
+                return dest
+            except ftplib.error_perm as exc:
+                tmp.unlink(missing_ok=True)
+                raise FileNotFoundError(f"FTP file not found: {full}") from exc
+            except Exception:
+                tmp.unlink(missing_ok=True)
+                raise
 
     def upload_bytes(self, data: bytes, remote_path: str) -> str:
         return self.upload_stream(io.BytesIO(data), remote_path)
@@ -522,56 +589,55 @@ class FTPStorageBackend(StorageBackend):
         basename = posixpath.basename(full)
         tmp_name = f"{basename}.part"
 
-        ftp = self._connect()
-        try:
-            self._chdir_or_create(ftp, parent)
-            ftp.storbinary(f"STOR {tmp_name}", stream, blocksize=CHUNK_SIZE)
+        with self._borrow_ftp() as ftp:
             try:
-                ftp.delete(basename)
-            except ftplib.error_perm:
-                pass
-            ftp.rename(tmp_name, basename)
-            return clean
-        except Exception:
-            try:
-                ftp.delete(tmp_name)
+                self._chdir_or_create(ftp, parent)
+                ftp.storbinary(f"STOR {tmp_name}", stream, blocksize=CHUNK_SIZE)
+                try:
+                    ftp.delete(basename)
+                except ftplib.error_perm:
+                    pass
+                ftp.rename(tmp_name, basename)
+                return clean
             except Exception:
-                pass
-            raise
-        finally:
-            self._safe_close(ftp)
+                try:
+                    ftp.delete(tmp_name)
+                except Exception:
+                    pass
+                raise
 
     def download_bytes(self, remote_path: str) -> bytes:
         full = self._full_path(remote_path)
-        buf = io.BytesIO()
-        ftp = self._connect()
-        try:
-            ftp.retrbinary(f"RETR {full}", buf.write, blocksize=CHUNK_SIZE)
-            return buf.getvalue()
-        except ftplib.error_perm as exc:
-            raise FileNotFoundError(f"FTP file not found: {full}") from exc
-        finally:
-            self._safe_close(ftp)
+
+        def _op(ftp: ftplib.FTP) -> bytes:
+            buf = io.BytesIO()
+            try:
+                ftp.retrbinary(f"RETR {full}", buf.write, blocksize=CHUNK_SIZE)
+                return buf.getvalue()
+            except ftplib.error_perm as exc:
+                raise FileNotFoundError(f"FTP file not found: {full}") from exc
+
+        return self._run_read_with_retry(_op)
 
     def exists(self, remote_path: str) -> bool:
         return self.get_size(remote_path) is not None
 
     def get_size(self, remote_path: str) -> int | None:
         full = self._full_path(remote_path)
-        ftp = self._connect()
-        try:
+
+        def _op(ftp: ftplib.FTP) -> int | None:
             try:
                 size = ftp.size(full)
                 return int(size) if size is not None else None
             except ftplib.error_perm:
                 return None
-        finally:
-            self._safe_close(ftp)
+
+        return self._run_read_with_retry(_op)
 
     def list_files(self, remote_dir: str) -> list[str]:
         full = self._full_path(remote_dir)
-        ftp = self._connect()
-        try:
+
+        def _op(ftp: ftplib.FTP) -> list[str]:
             try:
                 entries = ftp.nlst(full)
                 return sorted(
@@ -581,14 +647,14 @@ class FTPStorageBackend(StorageBackend):
                 )
             except ftplib.error_perm:
                 return []
-        finally:
-            self._safe_close(ftp)
+
+        return self._run_read_with_retry(_op)
 
     def list_entries(self, remote_dir: str) -> list[dict[str, Any]]:
         """List files and subdirectories on FTP with ``name``, ``is_dir``, and ``size``."""
         full = self._full_path(remote_dir) if remote_dir else self.base_dir
-        ftp = self._connect()
-        try:
+
+        def _op(ftp: ftplib.FTP) -> list[dict[str, Any]]:
             results: list[dict[str, Any]] = []
             try:
                 for name, facts in ftp.mlsd(full):
@@ -631,20 +697,17 @@ class FTPStorageBackend(StorageBackend):
                 except ftplib.error_perm:
                     results.append({"name": base, "is_dir": True, "size": None})
             return results
-        finally:
-            self._safe_close(ftp)
+
+        return self._run_read_with_retry(_op)
 
     def delete_file(self, remote_path: str) -> bool:
         full = self._full_path(remote_path)
-        ftp = self._connect()
-        try:
+        with self._borrow_ftp() as ftp:
             try:
                 ftp.delete(full)
                 return True
             except ftplib.error_perm:
                 return False
-        finally:
-            self._safe_close(ftp)
 
     def _delete_tree_on_ftp(self, ftp: ftplib.FTP, full_path: str) -> bool:
         try:
@@ -675,21 +738,17 @@ class FTPStorageBackend(StorageBackend):
 
     def delete_recursive(self, remote_path: str) -> bool:
         full = self._full_path(remote_path)
-        ftp = self._connect()
-        try:
+        with self._borrow_ftp() as ftp:
             return self._delete_tree_on_ftp(ftp, full)
-        finally:
-            self._safe_close(ftp)
 
     def list_root_entries(self) -> list[str]:
-        ftp = self._connect()
-        try:
+        def _op(ftp: ftplib.FTP) -> list[str]:
             try:
                 return sorted(e for e in ftp.nlst() if e and e not in (".", ".."))
             except ftplib.error_perm:
                 return []
-        finally:
-            self._safe_close(ftp)
+
+        return self._run_read_with_retry(_op)
 
     def stream_download(self, remote_path: str) -> Iterator[bytes]:
         """Stream ``remote_path`` from FTP chunk-by-chunk so HTTP clients receive bytes immediately."""
@@ -697,16 +756,15 @@ class FTPStorageBackend(StorageBackend):
         chunk_queue: queue.Queue[bytes | Exception | None] = queue.Queue(maxsize=8)
 
         def _worker() -> None:
-            ftp = self._connect()
             try:
-                ftp.retrbinary(f"RETR {full}", chunk_queue.put, blocksize=CHUNK_SIZE)
-                chunk_queue.put(None)
-            except ftplib.error_perm:
-                chunk_queue.put(FileNotFoundError(f"FTP file not found: {full}"))
+                with self._borrow_ftp() as ftp:
+                    try:
+                        ftp.retrbinary(f"RETR {full}", chunk_queue.put, blocksize=CHUNK_SIZE)
+                        chunk_queue.put(None)
+                    except ftplib.error_perm:
+                        chunk_queue.put(FileNotFoundError(f"FTP file not found: {full}"))
             except Exception as exc:
                 chunk_queue.put(exc)
-            finally:
-                self._safe_close(ftp)
 
         thread = threading.Thread(target=_worker, name="ftp-stream-dl", daemon=True)
         thread.start()

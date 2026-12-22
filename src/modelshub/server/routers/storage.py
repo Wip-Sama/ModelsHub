@@ -35,6 +35,7 @@ from modelshub.storage.backends import (
     sanitize_remote_path,
 )
 from modelshub.storage.cache import ArchiveCache
+from modelshub.storage.meta_cache import StorageMetadataCache
 from modelshub.storage.streaming import QueueStreamReader
 
 logger = logging.getLogger(__name__)
@@ -47,6 +48,22 @@ def _storage(request: Request) -> StorageBackend:
 
 def _cache(request: Request) -> ArchiveCache:
     return request.app.state.archive_cache
+
+
+def _meta_cache(request: Request) -> StorageMetadataCache:
+    mc: StorageMetadataCache | None = getattr(request.app.state, "meta_cache", None)
+    if mc is None:
+        mc = StorageMetadataCache(ttl_seconds=0.0)
+        request.app.state.meta_cache = mc
+    return mc
+
+
+def _safe_list_root_entries(storage: StorageBackend) -> list[str]:
+    try:
+        return storage.list_root_entries()
+    except Exception as exc:
+        logger.debug("Could not list storage root entries: %s", exc)
+        return []
 
 
 def _enforce_storage_access(
@@ -124,17 +141,23 @@ def storage_head(
             headers={
                 "Content-Length": str(cached.stat().st_size),
                 "Accept-Ranges": "bytes",
+                "Cache-Control": "private, max-age=300",
             },
         )
 
+    meta = _meta_cache(request)
+    cached_size = meta.get_size(clean)
+    if cached_size is not None:
+        return Response(status_code=200, headers={"Content-Length": str(cached_size)})
+
     storage = _storage(request)
-    if not storage.exists(clean):
-        raise HTTPException(status_code=404, detail="File not found")
-    headers: dict[str, str] = {}
     size = storage.get_size(clean)
-    if size is not None:
-        headers["Content-Length"] = str(size)
-    return Response(status_code=200, headers=headers)
+    if size is None:
+        if not storage.exists(clean):
+            raise HTTPException(status_code=404, detail="File not found")
+        return Response(status_code=200)
+    meta.set_size(clean, size)
+    return Response(status_code=200, headers={"Content-Length": str(size)})
 
 
 @router.get("/api/storage/file/{remote_path:path}")
@@ -157,26 +180,52 @@ def storage_get(
             path=str(cached),
             filename=os.path.basename(clean),
             media_type="application/octet-stream",
+            headers={"Cache-Control": "private, max-age=300"},
         )
 
     storage = _storage(request)
-    if not storage.exists(clean):
-        raise HTTPException(status_code=404, detail=f"Not found: {clean}")
+    stream_iter = iter(storage.stream_download(clean))
+    try:
+        first_chunk = next(stream_iter)
+    except StopIteration:
+        first_chunk = b""
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=f"Not found: {clean}") from exc
 
-    cacheable = cache.is_cacheable(clean)
+    is_archive = cache.is_archive_cacheable(clean)
+    cacheable = is_archive or cache.is_small_artifact_cacheable(clean)
+    max_cache_size = None if is_archive else cache.artifact_max_file_bytes
 
     def _stream():
         tmp_cache = None
         out_fp = None
+        written_bytes = 0
+        cache_aborted = False
         try:
             if cacheable:
                 tmp_cache = cache.stage_temp_path(clean)
                 out_fp = open(tmp_cache, "wb")
-            for chunk in storage.stream_download(clean):
-                if out_fp is not None:
-                    out_fp.write(chunk)
-                yield chunk
-            if out_fp is not None and tmp_cache is not None:
+
+            def _emit(chunk: bytes) -> bytes:
+                nonlocal out_fp, written_bytes, cache_aborted
+                if out_fp is not None and not cache_aborted:
+                    written_bytes += len(chunk)
+                    if max_cache_size is not None and written_bytes > max_cache_size:
+                        cache_aborted = True
+                        out_fp.close()
+                        out_fp = None
+                        if tmp_cache is not None and tmp_cache.exists():
+                            tmp_cache.unlink(missing_ok=True)
+                    else:
+                        out_fp.write(chunk)
+                return chunk
+
+            if first_chunk:
+                yield _emit(first_chunk)
+            for chunk in stream_iter:
+                if chunk:
+                    yield _emit(chunk)
+            if out_fp is not None and tmp_cache is not None and not cache_aborted:
                 out_fp.close()
                 out_fp = None
                 cache.commit(tmp_cache, clean)
@@ -208,10 +257,14 @@ async def storage_put(
 
     storage = _storage(request)
     cache = _cache(request)
+    meta = _meta_cache(request)
     public_url = build_public_url(settings.effective_public_base_url, clean)
 
-    # Zero-disk RAM-pipe streaming for non-cacheable files (MLflow artifacts, checkpoints, configs)
-    if not cache.is_cacheable(clean):
+    content_len_hdr = request.headers.get("content-length")
+    declared_size = int(content_len_hdr) if (content_len_hdr and content_len_hdr.isdigit()) else None
+
+    # Zero-disk RAM-pipe streaming for non-cacheable files (weights, checkpoints, oversized artifacts)
+    if not cache.is_cacheable(clean, size_bytes=declared_size):
         reader = QueueStreamReader(max_chunks=8)
         upload_error: list[BaseException] = []
 
@@ -236,6 +289,8 @@ async def storage_put(
             await asyncio.to_thread(worker.join)
             if upload_error:
                 raise upload_error[0]
+            meta.invalidate_path(clean)
+            meta.set_size(clean, total_bytes)
             return {"ok": True, "path": clean, "public_url": public_url, "size_bytes": total_bytes}
         except Exception as exc:
             reader.abort()
@@ -243,7 +298,7 @@ async def storage_put(
             logger.exception("Zero-disk streaming upload failed for %s: %s", clean, exc)
             raise HTTPException(status_code=502, detail=f"Storage upload failed: {exc}") from exc
 
-    # Write-through SSD cache path for immutable dataset/pack archives
+    # Write-through SSD cache path for immutable dataset/pack archives & small MLflow artifacts
     settings.hub_data_dir.mkdir(parents=True, exist_ok=True)
     fd, tmp_path = tempfile.mkstemp(prefix="hub_ul_", dir=str(settings.hub_data_dir))
     os.close(fd)
@@ -255,7 +310,10 @@ async def storage_put(
                     out.write(chunk)
                     total_bytes += len(chunk)
         storage.upload_file(tmp_path, clean)
-        cache.commit(Path(tmp_path), clean)
+        if cache.is_cacheable(clean, size_bytes=total_bytes):
+            cache.commit(Path(tmp_path), clean)
+        meta.invalidate_path(clean)
+        meta.set_size(clean, total_bytes)
         return {"ok": True, "path": clean, "public_url": public_url, "size_bytes": total_bytes}
     except Exception as exc:
         logger.exception("Storage upload failed for %s: %s", clean, exc)
@@ -284,6 +342,7 @@ def storage_delete(
     storage = _storage(request)
     deleted = storage.delete_recursive(clean) if recursive else storage.delete_file(clean)
     _cache(request).evict(clean, recursive=recursive)
+    _meta_cache(request).invalidate_path(clean, recursive=recursive)
     return {"ok": True, "path": clean, "deleted": bool(deleted)}
 
 
@@ -299,7 +358,13 @@ def storage_list(
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     _enforce_storage_access(actor, settings, f"{clean}/", write=False)
-    return {"dir": clean, "files": _storage(request).list_files(clean)}
+    meta = _meta_cache(request)
+    cached_files = meta.get_files(clean)
+    if cached_files is not None:
+        return {"dir": clean, "files": cached_files}
+    files = _storage(request).list_files(clean)
+    meta.set_files(clean, files)
+    return {"dir": clean, "files": files}
 
 
 @router.get("/api/storage/list-entries")
@@ -315,7 +380,13 @@ def storage_list_entries(
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     _enforce_storage_access(actor, settings, f"{clean}/" if clean else "", write=False)
-    return {"dir": clean, "entries": _storage(request).list_entries(clean)}
+    meta = _meta_cache(request)
+    cached_entries = meta.get_entries(clean)
+    if cached_entries is not None:
+        return {"dir": clean, "entries": cached_entries}
+    entries = _storage(request).list_entries(clean)
+    meta.set_entries(clean, entries)
+    return {"dir": clean, "entries": entries}
 
 
 @router.post("/api/storage/test-write")
@@ -338,7 +409,7 @@ def storage_test_write(
             "ok": True,
             "base_dir": base_dir,
             "latency_ms": round((time.monotonic() - t0) * 1000.0, 1),
-            "root_entries": storage.list_root_entries(),
+            "root_entries": _safe_list_root_entries(storage),
         }
     except Exception as exc:
         logger.warning("Storage write probe failed: %s", exc)
@@ -346,7 +417,7 @@ def storage_test_write(
             "ok": False,
             "base_dir": base_dir,
             "error": str(exc),
-            "root_entries": storage.list_root_entries(),
+            "root_entries": _safe_list_root_entries(storage),
         }
 
 
@@ -372,6 +443,7 @@ def clear_cache(
     request: Request,
     user: AuthContext = Depends(require_scope("admin")),
 ) -> dict[str, Any]:
+    _meta_cache(request).clear()
     return _cache(request).clear()
 
 

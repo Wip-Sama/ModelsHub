@@ -14,15 +14,58 @@ from modelshub.storage.backends import sanitize_remote_path
 
 logger = logging.getLogger(__name__)
 
+SMALL_ARTIFACT_EXTENSIONS: tuple[str, ...] = (
+    ".png",
+    ".jpg",
+    ".jpeg",
+    ".webp",
+    ".svg",
+    ".gif",
+    ".json",
+    ".yaml",
+    ".yml",
+    ".txt",
+    ".csv",
+    ".tsv",
+    ".html",
+    ".md",
+    ".log",
+    ".xml",
+    ".toml",
+    ".ini",
+    ".cfg",
+    ".conf",
+    ".py",
+    ".sh",
+)
+
+SMALL_ARTIFACT_FILENAMES: frozenset[str] = frozenset(
+    {
+        "mlmodel",
+        "registered_model_meta",
+        "requirements.txt",
+        "conda.yaml",
+        "python_env.yaml",
+        "meta.yaml",
+    }
+)
+
 
 class ArchiveCache:
-    """Manages a read/write-through local SSD cache with optional LRU size cap."""
+    """Manages a read/write-through local SSD cache with optional LRU size cap.
+
+    Caches both:
+    - Immutable dataset/pack/split archives (``.tar.gz``, ``.tgz``, ``.parquet``)
+    - Small MLflow/run viewer artifacts (plots, configs, JSON, CSV, logs <= ``artifact_max_file_bytes``)
+    Large binary weights (``.pt``, ``.onnx``, ``.safetensors``, etc.) stay zero-disk streamed.
+    """
 
     def __init__(
         self,
         cache_dir: Path,
         cacheable_prefixes: tuple[str, ...] = ("datasets/", "feature-packs/", "splits/"),
         max_bytes: int | None = None,
+        artifact_max_file_bytes: int = 25 * 1024 * 1024,
     ) -> None:
         self.cache_dir = cache_dir.resolve()
         self.cache_dir.mkdir(parents=True, exist_ok=True)
@@ -30,15 +73,38 @@ class ArchiveCache:
             p.strip("/").lower() + "/" for p in cacheable_prefixes if p.strip("/")
         )
         self.max_bytes = int(max_bytes) if (max_bytes is not None and max_bytes > 0) else None
+        self.artifact_max_file_bytes = max(0, int(artifact_max_file_bytes))
 
-    def is_cacheable(self, remote_path: str) -> bool:
-        """Return True when ``remote_path`` is an immutable archive eligible for SSD caching."""
+    def is_archive_cacheable(self, remote_path: str) -> bool:
+        """Return True when ``remote_path`` is an immutable dataset/pack archive."""
         lower = remote_path.lower()
         if not lower.endswith((".tar.gz", ".tgz", ".parquet")):
             return False
         if "/batches/" in lower or "/snapshots/" in lower:
             return True
         return lower.startswith(self.cacheable_prefixes)
+
+    def is_small_artifact_cacheable(
+        self,
+        remote_path: str,
+        size_bytes: int | None = None,
+    ) -> bool:
+        """Return True when ``remote_path`` is a small viewer/metadata artifact (e.g. MLflow plot/YAML)."""
+        if self.artifact_max_file_bytes <= 0:
+            return False
+        if size_bytes is not None and size_bytes > self.artifact_max_file_bytes:
+            return False
+        lower = remote_path.lower().strip("/")
+        basename = lower.rsplit("/", 1)[-1]
+        if basename in SMALL_ARTIFACT_FILENAMES:
+            return True
+        return lower.endswith(SMALL_ARTIFACT_EXTENSIONS)
+
+    def is_cacheable(self, remote_path: str, size_bytes: int | None = None) -> bool:
+        """Return True when ``remote_path`` is eligible for local SSD caching."""
+        return self.is_archive_cacheable(remote_path) or self.is_small_artifact_cacheable(
+            remote_path, size_bytes=size_bytes
+        )
 
     def path_for(self, remote_path: str) -> Path:
         clean = sanitize_remote_path(remote_path)
