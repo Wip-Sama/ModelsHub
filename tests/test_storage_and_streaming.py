@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import ftplib
 import io
+import socket
 import threading
 from pathlib import Path
 
@@ -101,6 +103,43 @@ def test_ftp_from_env_generic_and_aruba_aliases(monkeypatch: pytest.MonkeyPatch)
     fb2 = FTPStorageBackend.from_env()
     assert fb2.host == "ftp.generic.test"
     assert fb2.base_dir == "/modern"
+
+
+def test_ftp_connect_prefers_ipv4_and_preserves_tls_hostname(monkeypatch: pytest.MonkeyPatch) -> None:
+    events: list[tuple[str, str]] = []
+
+    class FakeFTPTLS:
+        def __init__(self, timeout: float = 60.0) -> None:
+            self.host = ""
+
+        def connect(self, host: str, port: int = 21, timeout: float = 60.0) -> None:
+            self.host = host
+            events.append(("connect", host))
+
+        def login(self, user: str, passwd: str) -> None:
+            events.append(("login_host", self.host))
+
+        def prot_p(self) -> None:
+            events.append(("prot_p", self.host))
+
+        def set_pasv(self, val: bool) -> None:
+            events.append(("pasv", str(val)))
+
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda host, port, family, socktype: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("203.0.113.10", 21))],
+    )
+    monkeypatch.setattr(ftplib, "FTP_TLS", FakeFTPTLS)
+
+    fb = FTPStorageBackend(host="ftp.aruba.test", user="u1", password="p1", use_tls=True)
+    fb._connect()
+    assert events == [
+        ("connect", "203.0.113.10"),
+        ("login_host", "ftp.aruba.test"),
+        ("prot_p", "ftp.aruba.test"),
+        ("pasv", "True"),
+    ]
 
 
 def test_archive_cache_and_storage_routes(tmp_path: Path) -> None:

@@ -12,6 +12,7 @@ import os
 import posixpath
 import queue
 import shutil
+import socket
 import threading
 import time
 import urllib.parse
@@ -363,17 +364,31 @@ class FTPStorageBackend(StorageBackend):
             use_tls=use_tls,
         )
 
+    def _resolve_connect_host(self) -> str:
+        """Prefer IPv4 resolution to avoid slow or failing AAAA lookups on IPv4-only FTP hosts."""
+        try:
+            infos = socket.getaddrinfo(self.host, self.port, socket.AF_INET, socket.SOCK_STREAM)
+            if infos:
+                return str(infos[0][4][0])
+        except OSError:
+            pass
+        return self.host
+
     def _connect(self) -> ftplib.FTP:
+        connect_host = self._resolve_connect_host()
         ftp: ftplib.FTP
         if self.use_tls:
             ftp_tls = ftplib.FTP_TLS(timeout=self.timeout)
-            ftp_tls.connect(self.host, self.port, timeout=self.timeout)
+            ftp_tls.connect(connect_host, self.port, timeout=self.timeout)
+            # Restore original hostname so TLS SNI and certificate verification match the hostname
+            ftp_tls.host = self.host
             ftp_tls.login(self.user, self.password)
             ftp_tls.prot_p()
             ftp = ftp_tls
         else:
             ftp = ftplib.FTP(timeout=self.timeout)
-            ftp.connect(self.host, self.port, timeout=self.timeout)
+            ftp.connect(connect_host, self.port, timeout=self.timeout)
+            ftp.host = self.host
             ftp.login(self.user, self.password)
         ftp.set_pasv(True)
         return ftp
