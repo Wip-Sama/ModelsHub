@@ -5,6 +5,21 @@ build/
 dist/
 wheels/
 *.egg-info
+.pytest_cache/
+.ruff_cache/
 
 # Virtual environments
-.venv
+.venv/
+
+# Secrets & local runtime data
+.env
+deploy/.env
+deploy/data/
+deploy/pgdata/
+deploy/mlflow-auth/
+deploy/mlartifacts/
+
+# Frontend build & dependencies
+frontend/node_modules/
+frontend/dist/
+frontend/*.tsbuildinfo

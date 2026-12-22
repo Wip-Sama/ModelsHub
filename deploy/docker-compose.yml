@@ -1,0 +1,91 @@
+name: modelshub-stack
+
+services:
+  modelshub:
+    image: ${HUB_IMAGE:-ghcr.io/wip-sama/modelshub:latest}
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    container_name: ${HUB_CONTAINER_NAME:-modelshub}
+    restart: unless-stopped
+    dns:
+      - 1.1.1.1
+      - 8.8.8.8
+    env_file:
+      - .env
+    environment:
+      - HUB_DATA_DIR=/data
+      - HUB_STATIC_DIR=/app/static
+    volumes:
+      - ./data:/data
+    ports:
+      - "${HUB_PORT:-8080}:8080"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+  postgres:
+    image: postgres:16-alpine
+    container_name: ${POSTGRES_CONTAINER_NAME:-modelshub-mlflow-postgres}
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: "${POSTGRES_USER:-mlflow}"
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}"
+      POSTGRES_DB: "${POSTGRES_DB:-mlflow}"
+    volumes:
+      - "${MLFLOW_PGDATA_DIR:-./pgdata}:/var/lib/postgresql/data"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-mlflow} -d ${POSTGRES_DB:-mlflow}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  mlflow:
+    image: ${MLFLOW_IMAGE:-ghcr.io/wip-sama/modelshub-mlflow:latest}
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.mlflow
+    container_name: ${MLFLOW_CONTAINER_NAME:-modelshub-mlflow}
+    restart: unless-stopped
+    ports:
+      - "${MLFLOW_PORT:-5055}:5055"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      modelshub:
+        condition: service_healthy
+    environment:
+      # Internal container-to-container link to modelshub (zero disk, FTPS backend)
+      HUB_URL: "http://modelshub:8080"
+      HUB_SERVICE_TOKEN: "${HUB_SERVICE_TOKEN:?Set HUB_SERVICE_TOKEN in .env}"
+
+      # Authentik OIDC auth (mlflow-oidc-auth)
+      OIDC_USERS_DB_URI: "sqlite:////auth-data/auth.db"
+      TRUSTED_PROXIES: "${MLFLOW_TRUSTED_PROXIES:-*}"
+      SECRET_KEY: "${MLFLOW_OIDC_SECRET_KEY:?Set MLFLOW_OIDC_SECRET_KEY in .env}"
+      OIDC_DISCOVERY_URL: "${MLFLOW_OIDC_DISCOVERY_URL:?Set MLFLOW_OIDC_DISCOVERY_URL in .env}"
+      OIDC_CLIENT_ID: "${MLFLOW_OIDC_CLIENT_ID:?Set MLFLOW_OIDC_CLIENT_ID in .env}"
+      OIDC_CLIENT_SECRET: "${MLFLOW_OIDC_CLIENT_SECRET:?Set MLFLOW_OIDC_CLIENT_SECRET in .env}"
+      OIDC_REDIRECT_URI: "${MLFLOW_OIDC_REDIRECT_URI:?Set MLFLOW_OIDC_REDIRECT_URI in .env}"
+      OIDC_GROUP_NAME: "${MLFLOW_OIDC_GROUP_NAME:-mlflow-users}"
+      OIDC_ADMIN_GROUP_NAME: "${MLFLOW_OIDC_ADMIN_GROUP_NAME:-mlflow-admins}"
+      OIDC_SCOPE: "${MLFLOW_OIDC_SCOPE:-openid profile email groups}"
+      OIDC_PROVIDER_DISPLAY_NAME: "${MLFLOW_OIDC_PROVIDER_DISPLAY_NAME:-Login with Authentik}"
+      MLFLOW_FLASK_SERVER_SECRET_KEY: "${MLFLOW_FLASK_SERVER_SECRET_KEY:-${MLFLOW_OIDC_SECRET_KEY}}"
+      MLFLOW_AUTH_ADMIN_PASSWORD: "${MLFLOW_AUTH_ADMIN_PASSWORD:-}"
+    volumes:
+      - "./mlflow-auth:/auth-data"
+      - "${MLFLOW_LEGACY_ARTIFACTS_DIR:-./mlartifacts}:/mlartifacts:ro"
+    command:
+      - mlflow
+      - server
+      - --host=0.0.0.0
+      - --port=5055
+      - --backend-store-uri=postgresql://${POSTGRES_USER:-mlflow}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-mlflow}
+      - --artifacts-destination=${MLFLOW_ARTIFACT_SCHEME:-modelshub}://${MLFLOW_ARTIFACTS_PREFIX:-mlflow-artifacts}
+      - --serve-artifacts
+      - --app-name=${MLFLOW_APP_NAME:-oidc-auth}
+      - --allowed-hosts=${MLFLOW_ALLOWED_HOSTS:-localhost:*,127.0.0.1:*}
+      - --cors-allowed-origins=${MLFLOW_CORS_ORIGINS:-http://localhost:5055}

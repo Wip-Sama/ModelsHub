@@ -1,0 +1,24 @@
+name: modelshub-hub-only
+
+services:
+  modelshub:
+    image: ${HUB_IMAGE:-ghcr.io/wip-sama/modelshub:latest}
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    container_name: ${HUB_CONTAINER_NAME:-modelshub}
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      - HUB_DATA_DIR=/data
+      - HUB_STATIC_DIR=/app/static
+    volumes:
+      - ./data:/data
+    ports:
+      - "${HUB_PORT:-8080}:8080"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
