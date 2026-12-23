@@ -31,12 +31,25 @@ def _redactor(request: Request) -> SecretRedactor:
     return request.app.state.redactor
 
 
+def _require_human_user(user: AuthContext) -> None:
+    if user.auth_method == "service":
+        raise HTTPException(
+            status_code=403,
+            detail=(
+                "Per-user credentials require a personal PAT or Web UI session, not "
+                "HUB_SERVICE_TOKEN / HUB_API_TOKEN. Run 'modelshub auth login' "
+                "(and unset legacy HUB_API_TOKEN in .env if present)."
+            ),
+        )
+
+
 @router.get("", response_model=list[CredentialStatusResponse])
 def list_credentials(
     user: AuthContext = Depends(get_current_user),
     db: HubDatabase = Depends(get_db),
 ) -> list[CredentialStatusResponse]:
     """Return masked status for all per-user providers. Never returns decrypted secrets."""
+    _require_human_user(user)
     rows = db.fetch_all("SELECT * FROM user_credentials WHERE user_id = ?", (user.user_id,))
     by_provider = {r["provider"]: r for r in rows}
     results: list[CredentialStatusResponse] = []
@@ -68,6 +81,7 @@ def upsert_credential(
     user: AuthContext = Depends(get_current_user),
     db: HubDatabase = Depends(get_db),
 ) -> CredentialStatusResponse:
+    _require_human_user(user)
     vault = _vault(request)
     redactor = _redactor(request)
 
@@ -162,6 +176,7 @@ def delete_credential(
     user: AuthContext = Depends(get_current_user),
     db: HubDatabase = Depends(get_db),
 ) -> dict[str, Any]:
+    _require_human_user(user)
     changed = db.execute(
         "DELETE FROM user_credentials WHERE user_id = ? AND provider = ?",
         (user.user_id, provider),
@@ -178,6 +193,7 @@ def test_credential(
     user: AuthContext = Depends(get_current_user),
     db: HubDatabase = Depends(get_db),
 ) -> dict[str, Any]:
+    _require_human_user(user)
     row = db.fetch_one(
         "SELECT * FROM user_credentials WHERE user_id = ? AND provider = ?",
         (user.user_id, provider),

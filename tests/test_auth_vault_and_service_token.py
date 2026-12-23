@@ -8,6 +8,7 @@ import pytest
 from cryptography.fernet import Fernet
 from fastapi.testclient import TestClient
 
+from modelshub.cli.client import load_cli_config, save_cli_config
 from modelshub.server.app import create_app
 from modelshub.server.auth.oidc import extract_roles_from_claims, resolve_user_role
 from modelshub.server.auth.tokens import mint_job_token
@@ -83,3 +84,33 @@ def test_service_token_and_job_jwt_isolation(tmp_path: Path) -> None:
     assert client.put("/api/storage/file/checkpoints/kaggle-job-42/last.pt", content=b"w", headers=job_hdr).status_code == 200
     assert client.put("/api/storage/file/runs/other-job/metrics.json", content=b"{}", headers=job_hdr).status_code == 403
     assert client.get("/api/me", headers=job_hdr).status_code == 403
+
+    # Service token cannot touch per-user credentials (returns clean 403, never 500 FK error)
+    assert client.get("/api/credentials", headers=svc_hdr).status_code == 403
+    r_cred = client.put(
+        "/api/credentials/colab",
+        json={"adc_json": {"client_id": "abc", "refresh_token": "tok"}},
+        headers=svc_hdr,
+    )
+    assert r_cred.status_code == 403
+    assert "HUB_SERVICE_TOKEN" in r_cred.json()["detail"]
+
+
+def test_load_cli_config_prefers_saved_pat_over_legacy_hub_api_token(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cfg_path = tmp_path / "credentials.json"
+    save_cli_config("https://hub.example.com", "mhub_pat_personal123", config_path=cfg_path)
+    monkeypatch.delenv("HUB_TOKEN", raising=False)
+    monkeypatch.setenv("HUB_URL", "https://hub.example.com")
+    monkeypatch.setenv("HUB_API_TOKEN", "legacy-service-token")
+
+    url, tok = load_cli_config(config_path=cfg_path)
+    assert url == "https://hub.example.com"
+    assert tok == "mhub_pat_personal123"
+
+    # Explicit HUB_TOKEN still overrides saved PAT
+    monkeypatch.setenv("HUB_TOKEN", "mhub_pat_override999")
+    _, tok2 = load_cli_config(config_path=cfg_path)
+    assert tok2 == "mhub_pat_override999"

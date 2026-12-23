@@ -36,10 +36,11 @@ def save_cli_config(hub_url: str, token: str, config_path: Path | None = None) -
 
 
 def load_cli_config(config_path: Path | None = None) -> tuple[str, str]:
-    """Load ``(hub_url, token)`` from env vars / ``.env`` first, then ``credentials.json``."""
+    """Load ``(hub_url, token)`` prioritizing explicit ``HUB_TOKEN``, saved personal PAT, then service tokens."""
     load_dotenv_file()
     env_url = os.environ.get("HUB_URL", "").strip().rstrip("/")
-    env_tok = (
+    explicit_tok = os.environ.get("HUB_TOKEN", "").strip()
+    service_or_legacy_tok = (
         os.environ.get("HUB_API_TOKEN")
         or os.environ.get("HUB_SERVICE_TOKEN")
         or ""
@@ -57,7 +58,14 @@ def load_cli_config(config_path: Path | None = None) -> tuple[str, str]:
             pass
 
     hub_url = env_url or file_url
-    token = env_tok or file_tok
+    # Prefer explicit HUB_TOKEN, then saved personal PAT (mhub_pat_...) from `modelshub auth login`,
+    # falling back to HUB_API_TOKEN / HUB_SERVICE_TOKEN for headless/service usage.
+    if explicit_tok:
+        token = explicit_tok
+    elif file_tok.startswith("mhub_pat_"):
+        token = file_tok
+    else:
+        token = service_or_legacy_tok or file_tok
     if not hub_url:
         raise RuntimeError(
             "ModelsHub URL is not configured. Run `modelshub auth login --hub-url https://...` "
