@@ -7,6 +7,8 @@ Supports both:
 - **Layered-Batch Dataset mode** (``--dataset <name>@<version>``): materializes versioned
   incremental batches via ``DatasetRegistry`` (reusing local mirrors such as ``/kaggle/input/*``
   or Google Drive caches) and passes ``--data-dir`` (plus ``MODELSHUB_DATASET_META_JSON``).
+- **Direct input mode**: when no Hub dataset spec is set, a single explicit local dataset mount
+  can be passed directly as ``--data-dir`` without copying its contents.
 """
 
 from __future__ import annotations
@@ -30,6 +32,32 @@ from modelshub.storage.backends import HubHTTPSBackend, sha256_file
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
 logger = logging.getLogger("modelshub.runner")
+
+
+def _resolve_data_dir(
+    default_dir: Path,
+    local_dataset_dirs: list[str],
+    materialized_path: str | Path | None = None,
+) -> Path:
+    if materialized_path:
+        return Path(materialized_path)
+
+    mounts: list[Path] = []
+    for raw_path in local_dataset_dirs:
+        if not raw_path.strip():
+            continue
+        mount = Path(raw_path)
+        if not mount.is_dir():
+            raise RuntimeError(f"Configured local dataset mount does not exist: {mount}")
+        if mount not in mounts:
+            mounts.append(mount)
+
+    if len(mounts) > 1:
+        raise RuntimeError(
+            "Multiple local dataset mounts were provided without a Hub dataset spec; "
+            "attach exactly one dataset or use a Hub dataset spec."
+        )
+    return mounts[0] if mounts else default_dir
 
 
 def _fetch_pack_metadata(
@@ -228,6 +256,12 @@ def main(argv: list[str] | None = None) -> int:
             dataset_meta["materialized_path"] = mat_path
             dataset_meta["is_staged_snapshot"] = is_snapshot
 
+        experiment_data_dir = _resolve_data_dir(
+            data_dir,
+            args.local_dataset_dir,
+            dataset_meta.get("materialized_path"),
+        )
+
         if args.feature_pack:
             meta = _fetch_pack_metadata(client, hub_url, token, args.feature_pack, "feature_pack")
             archive_path = work_dir / Path(meta["remote_key"]).name
@@ -265,7 +299,7 @@ def main(argv: list[str] | None = None) -> int:
             "--config",
             args.config,
             "--data-dir",
-            str(dataset_meta.get("materialized_path") or data_dir),
+            str(experiment_data_dir),
             "--output-dir",
             str(output_dir),
             "--max-runtime-minutes",

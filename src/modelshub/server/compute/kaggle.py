@@ -33,12 +33,20 @@ def build_repo_checkout_snippet(repo_dir: str, cfg_var: str) -> str:
         "        subprocess.check_call(['git', '-C', repo_dir, 'checkout', '-B', branch, 'FETCH_HEAD'])\n"
         "else:\n"
         "    os.makedirs(repo_dir, exist_ok=True)\n"
+        "repo_src_dir = os.path.join(repo_dir, 'src')\n"
+        "if os.path.isdir(repo_src_dir):\n"
+        "    current_pythonpath = os.environ.get('PYTHONPATH', '')\n"
+        "    os.environ['PYTHONPATH'] = repo_src_dir + (os.pathsep + current_pythonpath if current_pythonpath else '')\n"
         "try:\n"
         "    import modelshub.runner.run_experiment  # noqa: F401\n"
         "except ImportError:\n"
         "    hub_pkg = os.environ.get('MODELSHUB_PACKAGE_SPEC', 'git+https://github.com/Wip-Sama/ModelsHub.git')\n"
         "    print(f'Installing modelshub runner ({hub_pkg})...', flush=True)\n"
         "    subprocess.check_call([sys.executable, '-m', 'pip', 'install', '-q', hub_pkg])\n"
+        "cloud_requirements = os.path.join(repo_dir, 'requirements-cloud.txt')\n"
+        "if os.path.isfile(cloud_requirements):\n"
+        "    print(f'Installing project cloud requirements from {cloud_requirements}...', flush=True)\n"
+        "    subprocess.check_call([sys.executable, '-m', 'pip', 'install', '-q', '-r', cloud_requirements])\n"
     )
 
 

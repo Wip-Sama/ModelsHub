@@ -15,6 +15,7 @@ Project-agnostic, self-hosted **ML Experiment, Storage & Compute Hub** with inte
 - **Complete Setup & Every Key/Token:** [docs/SETUP_GUIDE.md](docs/SETUP_GUIDE.md)
 - **Experiment Runner Contract:** [docs/EXPERIMENT_CONTRACT.md](docs/EXPERIMENT_CONTRACT.md)
 - **Migrating Existing Projects:** [docs/MIGRATION_WOMODELS.md](docs/MIGRATION_WOMODELS.md) · [docs/MIGRATION_ALGAE.md](docs/MIGRATION_ALGAE.md)
+- **Algae Dynamics on Kaggle:** [docs/KAGGLE_ALGAE_DYNAMICS.md](docs/KAGGLE_ALGAE_DYNAMICS.md)
 
 ## Quick Start (Client / ML Repo)
 
