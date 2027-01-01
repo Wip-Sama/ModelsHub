@@ -21,11 +21,16 @@ and the ModelsHub runner contract:
   `--data-dir`. Multiple mounts without a Hub dataset spec are rejected as
   ambiguous.
 
-These integration changes are local and unpushed. Before submitting a run:
+The Algae Dynamics and ModelsHub integration branches are published, but the
+runner changes are not active on the live Hub. Before submitting a run:
 
-1. Publish the Algae Dynamics integration branch so Kaggle can clone it.
-2. Deploy the ModelsHub integration branch so the service can attach and pass
+1. Deploy the ModelsHub integration branch so the service can attach and pass
    the Kaggle dataset mount to the runner.
+2. Ensure the Hub's configured repository is Algae Dynamics. The Hub currently
+   has one global `REPO_URL`, and `--branch` only selects a branch within that
+   repository. On a shared Hub still serving WOModels, use a separate
+   Algae-configured deployment or add allowlisted per-job repository selection;
+   do not change the shared repository setting blindly.
 
 A local one-epoch smoke has verified MLflow metric/artifact logging and
 registered `algae-dynamics-tcn-smoke`. It does not verify execution on
