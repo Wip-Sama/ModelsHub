@@ -4,7 +4,7 @@ from base64 import b64encode
 from pathlib import Path
 from types import SimpleNamespace
 
-from modelshub.server.compute.kaggle import build_repo_checkout_snippet
+from modelshub.server.compute.kaggle import KaggleDispatcher, build_repo_checkout_snippet
 
 
 def test_repo_checkout_adds_src_layout_to_pythonpath(
@@ -107,3 +107,21 @@ def test_repo_checkout_keeps_github_token_out_of_clone_command(
         + b64encode(f"x-access-token:{token}".encode()).decode()
     )
     assert "GITHUB_TOKEN" not in os.environ
+
+
+def test_render_kernel_bundle_checks_nested_kaggle_dataset_mount(tmp_path: Path) -> None:
+    dispatcher = KaggleDispatcher(tmp_path)
+    bundle_dir = dispatcher.render_kernel_bundle(
+        work_dir=tmp_path / "bundle",
+        job={
+            "id": "job-1",
+            "config_path": "configs/kaggle-smoke.yaml",
+            "kaggle_dataset_sources_json": '["mariodandrea/simulated-chlamydomonas"]',
+        },
+        slug="wipsama/algae-train-slot1",
+        repo_url="https://github.com/bytestrick/algae-dynamics.git",
+        hub_public_url="https://hub.example.com",
+        bootstrap_ticket="ticket-1",
+    )
+    script = (bundle_dir / "train_kaggle.py").read_text(encoding="utf-8")
+    assert "'/kaggle/input/datasets/' + _slug_s" in script

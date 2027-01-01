@@ -42,4 +42,17 @@ def test_resolve_data_dir_rejects_missing_mount(tmp_path: Path) -> None:
     missing = tmp_path / "missing"
 
     with pytest.raises(RuntimeError, match="Configured local dataset mount does not exist"):
-        _resolve_data_dir(tmp_path / "work", [str(missing)])
+        _resolve_data_dir(tmp_path / "work", [str(missing)], kaggle_input_root=tmp_path / "no-kaggle")
+
+
+def test_resolve_data_dir_finds_nested_kaggle_datasets_mount(tmp_path: Path) -> None:
+    kaggle_root = tmp_path / "kaggle_input"
+    nested = kaggle_root / "datasets" / "mariodandrea" / "simulated-chlamydomonas"
+    nested.mkdir(parents=True)
+
+    resolved = _resolve_data_dir(
+        tmp_path / "work",
+        ["/kaggle/input/simulated-chlamydomonas"],
+        kaggle_input_root=kaggle_root,
+    )
+    assert resolved == nested

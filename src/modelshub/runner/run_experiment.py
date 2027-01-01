@@ -34,10 +34,25 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(
 logger = logging.getLogger("modelshub.runner")
 
 
+def _find_kaggle_mount_fallback(mount: Path, kaggle_input_root: Path = Path("/kaggle/input")) -> Path | None:
+    """Locate a Kaggle dataset mounted under nested layouts like ``/kaggle/input/datasets/<owner>/<slug>``."""
+    if not kaggle_input_root.is_dir():
+        return None
+    target_name = mount.name
+    if not target_name:
+        return None
+    for depth_pattern in ("*", "*/*", "*/*/*"):
+        for candidate in sorted(kaggle_input_root.glob(depth_pattern)):
+            if candidate.is_dir() and candidate.name == target_name:
+                return candidate
+    return None
+
+
 def _resolve_data_dir(
     default_dir: Path,
     local_dataset_dirs: list[str],
     materialized_path: str | Path | None = None,
+    kaggle_input_root: Path = Path("/kaggle/input"),
 ) -> Path:
     if materialized_path:
         return Path(materialized_path)
@@ -48,7 +63,12 @@ def _resolve_data_dir(
             continue
         mount = Path(raw_path)
         if not mount.is_dir():
-            raise RuntimeError(f"Configured local dataset mount does not exist: {mount}")
+            fallback = _find_kaggle_mount_fallback(mount, kaggle_input_root=kaggle_input_root)
+            if fallback is not None:
+                logger.info("Resolved Kaggle dataset mount %s -> %s", mount, fallback)
+                mount = fallback
+            else:
+                raise RuntimeError(f"Configured local dataset mount does not exist: {mount}")
         if mount not in mounts:
             mounts.append(mount)
 

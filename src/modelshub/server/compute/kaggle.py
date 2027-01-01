@@ -240,9 +240,16 @@ class KaggleDispatcher:
             + build_repo_checkout_snippet("/kaggle/working/project_repo", "JOB")
             + build_runner_argv_snippet("JOB")
             + "for _slug in JOB.get('kaggle_dataset_sources', []):\n"
-            "    _leaf = str(_slug).strip().split('/')[-1]\n"
+            "    _slug_s = str(_slug).strip().strip('/')\n"
+            "    _leaf = _slug_s.split('/')[-1] if _slug_s else ''\n"
             "    if _leaf:\n"
-            "        cmd.extend(['--local-dataset-dir', '/kaggle/input/' + _leaf])\n"
+            "        _candidates = [\n"
+            "            '/kaggle/input/' + _leaf,\n"
+            "            '/kaggle/input/datasets/' + _slug_s,\n"
+            "            '/kaggle/input/' + _slug_s,\n"
+            "        ]\n"
+            "        _resolved = next((p for p in _candidates if os.path.isdir(p)), _candidates[0])\n"
+            "        cmd.extend(['--local-dataset-dir', _resolved])\n"
             "subprocess.check_call(cmd, cwd=repo_dir)\n"
         )
         (work_dir / "train_kaggle.py").write_text(script, encoding="utf-8")
